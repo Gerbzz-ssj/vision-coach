@@ -19,6 +19,18 @@ export function decode(o, n) {
   return groups.flatMap(g => nms(g, 0.5));
 }
 
+/** YOLO11n [84, n]: only its traffic lights and stop signs. */
+export function decodeCoco(o, n) {
+  const out = [];
+  for (let i = 0; i < n; i++) for (const [c, cls] of [[9, LIGHT], [11, STOP]]) {
+    const score = o[(4 + c) * n + i];
+    if (score < 0.3) continue;
+    const x = o[i], y = o[n + i], w = o[2 * n + i] / 2, h = o[3 * n + i] / 2;
+    out.push({ x1: x - w, y1: y - h, x2: x + w, y2: y + h, score, cls });
+  }
+  return nms(out, 0.5);
+}
+
 /** What a read sign means. h = height in metres, say = words, keep = remember it for next time. */
 const WORDS = {
   'stop': { kind: 'stop', h: 0.75, text: 'stop sign', keep: true }, 'yield': { kind: 'yield', h: 0.75, text: 'yield', keep: true },
@@ -64,21 +76,22 @@ export class Eyes {
       const w = d.x2 - d.x1, h = d.y2 - d.y1, x = (d.x1 + d.x2) / 2, y = (d.y1 + d.y2) / 2, group = d.cls <= STOP ? SIGN : d.cls;
       let tr = null, near = Infinity;
       for (const k of this.tracks) {
-        if (k.group !== group || k.t >= t || h < k.h * 0.6 || h > k.h * 1.9) continue;
+        if ((k.group >= CONE || group >= CONE ? k.group !== group : false) || k.t >= t || h < k.h * 0.6 || h > k.h * 1.9) continue;
         const e = Math.hypot(k.x - x, k.y - y);
         if (e < Math.max(60, h * 2) && e < near) { near = e; tr = k; }
       }
       if (!tr) { tr = { id: this.next++, group, hits: 0, score: 0, votes: {}, sum: 0, first: t, lamps: [] }; this.tracks.push(tr); }
       Object.assign(tr, { box: d, x, y, w, h, t, cls: d.cls }); tr.hits++; tr.score = Math.max(tr.score, d.score);
+      if (group === LIGHT && !tr.plate) tr.group = LIGHT;
       this.place(tr, fw, cam, path, s, here);
     }
     this.tracks = this.tracks.filter(k => t - k.t <= 1.2 || (k.done = k.done ?? false, t - k.t < 1.6));
-    return this.tracks.filter(k => k.t === t && k.group === SIGN && !k.sure && k.h >= 13 && k.d < 130).sort((a, b) => b.h - a.h).slice(0, 3);
+    return this.tracks.filter(k => k.t === t && k.group <= LIGHT && !k.sure && k.h >= 13 && k.d < 130).sort((a, b) => b.h - a.h).slice(0, 3);
   }
 
   place(k, fw, cam, path, s, here) {
     if (k.group >= CONE) { const g = onGround(k.box, fw, cam.f, cam.horizon); k.d = g.d; k.side = g.x; }
-    else { k.d = cam.f * (k.group === LIGHT ? 1.05 : (k.mean?.h ?? 0.8) * (this.fast ? 1.4 : 1)) / k.h; k.side = (k.x - fw / 2) / cam.f * k.d; }
+    else { k.d = cam.f * (k.group === LIGHT ? 1.05 : (k.mean?.h ?? 0.8) * (this.fast ? 1.4 : 1)) / (k.group === LIGHT ? Math.max(k.h, k.w) : k.h); k.side = (k.x - fw / 2) / cam.f * k.d; }
     k.s = s + k.d; k.off = k.side;
     if (path) {          // sideways from the road itself, following its bend
       const p = path.point(Math.min(k.s, path.length)), a = here.heading, wx = here.x + Math.sin(a) * k.d + Math.cos(a) * k.side, wy = here.y + Math.cos(a) * k.d - Math.sin(a) * k.side;
@@ -88,6 +101,8 @@ export class Eyes {
 
   /** One reading of a sign: its label and how sure the reader was. */
   read(k, label, p) {
+    // The finder sometimes takes a yellow plate for a traffic light; the reader knows better.
+    if (k.group === LIGHT) { k.looked = (k.looked ?? 0) + 1; if (label === 'other' || label === 'signal ahead' || p < 0.7) return; k.group = SIGN; k.plate = true; k.lamps = []; k.pin = null; }
     if (p < 0.5) return;
     k.votes[label] = (k.votes[label] ?? 0) + p; k.sum += p;
     const [best, v] = Object.entries(k.votes).sort((a, b) => b[1] - a[1])[0];
@@ -121,7 +136,7 @@ export class Eyes {
         }
         if (m.keep && m.kind !== 'school') k.pin ??= { kind: m.kind, text: m.text };
       } else if (k.group === SIGN && k.cls === STOP && !k.sure && k.score > 0.6 && k.hits >= 5 && roadside && k.sum < 0.5) k.pin ??= { kind: 'stop', text: 'stop sign' };
-      if (k.group === LIGHT && !this.fast && k.hits >= 4 && k.score > 0.45 && Math.abs(k.off) < 14 && k.d < 120) {
+      if (k.group === LIGHT && !this.fast && k.lamps.length >= 2 && k.hits >= 4 && k.score > 0.45 && Math.abs(k.off) < 14 && k.d < 120) {
         k.pin ??= { kind: 'lights', text: 'traffic lights' };
         const red = k.lamps.length >= 3 && k.lamps.slice(-3).every(c => c === 'red'), others = this.tracks.some(q => q.group === LIGHT && q !== k && q.lamps.slice(-2).includes('green'));
         if (red && !others && v > 6 && k.d > 15) once('red', 20, 'red light');

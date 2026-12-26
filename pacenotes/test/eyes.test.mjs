@@ -55,3 +55,9 @@ test('lamp colours', () => {
   assert.equal(lamp(pic(1, [250, 60, 50]), 12, 24), 'red'); assert.equal(lamp(pic(17, [60, 240, 160]), 12, 24), 'green'); assert.equal(lamp(pic(9, [250, 200, 60]), 12, 24), 'yellow'); assert.equal(lamp(pic(9, [30, 30, 30]), 12, 24), null);
   assert.equal(meaning('hairpin left').say, 'hairpin left');
 });
+test('a yellow speed plate mistaken for a traffic light becomes a sign again', () => {
+  const a = approach({ x: 5, y: 150, h: 0.5, cls: LIGHT, label: 'advise 20' });
+  assert.deepEqual(a.said, ['20 advised']); assert.equal(a.finds.length, 0);
+  assert.ok(approach({ x: 2, y: 150, h: 1.05, cls: LIGHT, label: 'other' }, { lit: 'green' }).finds.length);
+  assert.equal(approach({ x: 5, y: 150, h: 1.05, cls: LIGHT, label: 'other' }).finds.length, 0, 'an unlit school flasher');
+});

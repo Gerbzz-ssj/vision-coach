@@ -1,16 +1,16 @@
 // Keeps the whole app on the phone. Change VERSION with every release.
-const VERSION = 'pn-3', HERE = '/pacenotes/', EXTRA = [];
+const VERSION = 'pn-4', HERE = '/pacenotes/', EXTRA = [];
 const FILES = ['./', 'index.html', 'style.css', 'config.js', 'app.js', 'road.js', 'route.js', 'hills.js', 'eyes.js', 'look.js', 'vision.js', 'worker.js', 'maps.js', 'store.js', 'audio.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png', 'data/dragon.json',
   '../core.js', '../ort/ort.wasm.min.mjs', '../ort/ort-wasm-simd-threaded.mjs', '../ort/ort-wasm-simd-threaded.wasm', ...EXTRA];
 // The camera models are fetched the first time the camera is used, then kept. Both apps share them.
 // Change this name (in both sw.js files) when a model changes.
-const MODELS = 'pace-models-1';
+const MODELS = 'pace-models-2';
 
 self.addEventListener('install', e => e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => (k.startsWith(VERSION.replace(/\d+$/, '')) && k !== VERSION) || (k.startsWith('pace-models-') && k !== MODELS)).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 async function answer(req) {
   const url = req.url.replace(`${HERE}ort/`, '/ort/');        // see worker.js
-  if (/\/models\/(road|signs|reader)\./.test(url)) {
+  if (/\/models\/(road|signs|reader|yolo11n_256x416)\./.test(url)) {
     const c = await caches.open(MODELS), have = await c.match(url);
     if (have) return have;
     const r = await fetch(url, { cache: 'reload' });

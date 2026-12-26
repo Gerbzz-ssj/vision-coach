@@ -7,8 +7,9 @@ export function roadView(fw, fh, horizon) {
   const w = fw * 0.52, h = w * 192 / 320, x1 = (fw - w) / 2, y1 = clamp(horizon - h * 0.22, 0, fh - h);
   return { x1, y1, x2: x1 + w, y2: y1 + h };
 }
-export function signView(fw, fh, horizon, near) {
-  if (near) { const h = fw * 320 / 512; return { x1: 0, y1: (fh - h) / 2, x2: fw, y2: (fh + h) / 2 }; }
+/** Straight ahead and up, where traffic lights hang. */
+export function lightView(fw, fh, horizon) { const w = fw * 0.56, h = w * 256 / 416, x1 = (fw - w) / 2, y1 = clamp(horizon - h * 0.82, 0, fh - h); return { x1, y1, x2: x1 + w, y2: y1 + h }; }
+export function signView(fw, fh, horizon) {
   const w = fw * 0.42, h = w * 320 / 512, x1 = fw * 0.42, y1 = clamp(horizon - h * 0.72, 0, fh - h);         // ahead and to the right, where signs stand
   return { x1, y1, x2: x1 + w, y2: y1 + h };
 }
