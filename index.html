@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vision Coach</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Vision Coach">
+<meta name="theme-color" content="#000000">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+:root{color-scheme:dark;--ink:#ebebeb;--quiet:#9a9a9a;--cue:#ffb021;--lead:#78e6ff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:#000;color:var(--ink);font:16px/1.4 -apple-system,system-ui,sans-serif;overflow:hidden;overscroll-behavior:none;-webkit-user-select:none;user-select:none}
+video,#road{position:fixed;inset:0;width:100%;height:100%;object-fit:contain}
+video{visibility:hidden}.pic video{visibility:visible}
+button{font:600 15px/1 inherit;font-family:inherit;color:var(--ink);background:#000b;border:1px solid #666;border-radius:99px;min-height:44px;padding:0 16px}
+button:active{opacity:.5}
+.big{background:var(--cue);color:#000;border:0;font-size:17px;padding:0 24px;min-height:50px}
+#hud{position:fixed;inset:0;padding:max(10px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));pointer-events:none}
+#hud>*{position:absolute}
+.plate{background:#0009;border-radius:6px;padding:3px 8px}
+#score{top:max(14px,env(safe-area-inset-top));color:var(--quiet);font-size:14px}
+#btns{top:max(10px,env(safe-area-inset-top));right:max(14px,env(safe-area-inset-right));display:flex;gap:8px;pointer-events:auto}
+.moving:not(.awake) #btns{display:none}
+#speed{bottom:max(12px,env(safe-area-inset-bottom))}
+#mph{font-size:62px;font-weight:650;line-height:.95;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+#speed small{font-size:17px;color:var(--quiet)}
+#status{font-size:15px}
+#problem{bottom:calc(max(12px,env(safe-area-inset-bottom)) + 110px);color:var(--cue);font-weight:600}
+#debug{bottom:max(12px,env(safe-area-inset-bottom));right:max(14px,env(safe-area-inset-right));font:11px ui-monospace,monospace;color:var(--quiet)}
+#cue{position:fixed;inset:0;border:8px solid var(--cue);border-radius:50px;text-align:center;padding-top:62px;pointer-events:none}
+#cue b{display:inline-block;background:#000d;border-radius:16px;padding:0 26px;color:var(--cue);font-size:min(19vh,10vw);line-height:1.15;letter-spacing:.03em}
+#cue i{display:block;font:700 26px inherit;font-family:inherit;color:#ff463c}
+.sheet{position:fixed;inset:0;background:#000;overflow:auto;-webkit-overflow-scrolling:touch;padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+.sheet>div{max-width:600px;margin:auto}
+h1{font-size:24px;margin:0 0 6px}ul{margin:10px 0 16px;padding-left:20px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+label{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:10px 0;border-bottom:1px solid #333}
+input[type=number]{font:16px inherit;font-family:inherit;width:92px;min-height:44px;background:#1b1b1b;color:var(--ink);border:1px solid #555;border-radius:8px;padding:0 10px;text-align:right}
+p.note{color:var(--quiet);font-size:14px}
+#turn{display:none;position:fixed;inset:auto 0 45%;text-align:center;font-weight:600;font-size:20px;pointer-events:none}
+@media(orientation:portrait){.live #turn{display:block}#btns{flex-wrap:wrap;justify-content:flex-end;left:30%}#debug{bottom:auto;top:40%}}
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<canvas id="road"></canvas>
+<div id="hud" hidden>
+  <div id="score" class="plate"></div>
+  <div id="btns"><button id="bDemo">Demo</button><button id="bPic">Picture off</button><button id="bCal">Calibrate</button></div>
+  <div id="problem" class="plate" hidden></div>
+  <div id="speed" class="plate"><span id="mph">--</span> <small>mph</small><div id="status"></div></div>
+  <div id="debug" class="plate"></div>
+</div>
+<div id="turn">Turn the phone sideways</div>
+<div id="cue" hidden><b>LIFT · COAST</b><i id="brk" hidden>LEAD BRAKING</i></div>
+
+<div id="intro" class="sheet"><div>
+  <h1>Vision Coach</h1>
+  <strong>Helps you save gas. It is not a safety system.</strong>
+  <ul>
+    <li>It does not warn about collisions and never tells you to brake.</li>
+    <li>It goes quiet when a car is close. Quiet never means all clear.</li>
+    <li>Keep your eyes on the road. Set it up before you drive.</li>
+    <li>Mount the phone where it doesn't block your view.</li>
+  </ul>
+  <div class="row"><button id="bStart" class="big">Start</button><button id="bTry">Try the demo</button></div>
+  <p class="note" id="offline">Saving the app to this phone…</p>
+  <p class="note">Video stays on the phone. Nothing is recorded or sent anywhere.</p>
+</div></div>
+
+<div id="cal" class="sheet" hidden><div>
+  <h1>Calibrate</h1>
+  <label>Camera height above the road (inches) <input id="iH" type="number" inputmode="decimal" min="24" max="100" step="1"></label>
+  <label>Pitch trim (degrees, + looks higher) <input id="iT" type="number" min="-15" max="15" step="0.5"></label>
+  <label>Lens view (degrees wide) <input id="iF" type="number" inputmode="decimal" min="45" max="90" step="0.5"></label>
+  <label>Reset learned pitch <input id="iR" type="checkbox"></label>
+  <p class="note" id="calInfo"></p>
+  <p class="note">Leave trim at 0 unless distances are always off. If distances read too long, raise the lens view. If they read too short, lower it.</p>
+  <div class="row"><button id="bSave" class="big">Save</button><button id="bCancel">Cancel</button></div>
+</div></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
