@@ -1,5 +1,5 @@
 // Keeps the whole app on the phone. Change VERSION with every release.
-const VERSION = 'pnv-2', HERE = '/pacenotes-voice/', EXTRA = ['ears.js', 'ears-worker.js', 'mic-worklet.js', 'ears/words.json', 'ears/encoder.onnx', 'ears/decoder.onnx', 'ears/joiner.onnx'];
+const VERSION = 'pnv-3', HERE = '/pacenotes-voice/', EXTRA = ['ears.js', 'ears-worker.js', 'mic-worklet.js', 'ears/words.json', 'ears/encoder.onnx', 'ears/decoder.onnx', 'ears/joiner.onnx'];
 const FILES = ['./', 'index.html', 'style.css', 'config.js', 'app.js', 'road.js', 'route.js', 'hills.js', 'eyes.js', 'look.js', 'vision.js', 'worker.js', 'maps.js', 'store.js', 'audio.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png', 'data/dragon.json',
   '../core.js', '../ort/ort.wasm.min.mjs', '../ort/ort-wasm-simd-threaded.mjs', '../ort/ort-wasm-simd-threaded.wasm', ...EXTRA];
 // The camera models are fetched the first time the camera is used, then kept. Both apps share them.

@@ -3,7 +3,7 @@ import { CoDriver, Flat, Follower, Path, PretendDrive, Roads, clamp, longDistanc
 import { CONE, LIGHT, known } from './eyes.js';
 import { Hills, hillNotes, profile } from './hills.js';
 import { toPixel } from './look.js';
-import { RoutePath, along, route as findRoute, search } from './route.js';
+import { RoutePath, along, coordinates, route as findRoute, search } from './route.js';
 import { Vision } from './vision.js';
 import { Maps } from './maps.js';
 import { db, saveSettings, settings } from './store.js';
@@ -763,7 +763,9 @@ $('sDone').onclick = () => { audio.hush(); show('set', false); };
 
 // ---------------------------------------------------------------- Destination
 
-const here = () => lastFix && now() - lastFix.t < 60 ? Promise.resolve(lastFix) : new Promise((ok, no) => navigator.geolocation ? navigator.geolocation.getCurrentPosition(({ coords: c }) => ok(lastFix = { lat: c.latitude, lon: c.longitude, speed: null, heading: null, acc: c.accuracy, t: now() }), e => no(new Error(e.code === 1 ? 'Location is off for this site. Allow it, then try again.' : "Can't get your location yet. Try again outside.")), { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 }) : no(new Error('This browser has no location.')));
+// Links can carry a trip: ?to=Lake Wales, and ?from=28.0,-81.7 to look at a route from somewhere else.
+const link = new URLSearchParams(location.search), linkFrom = coordinates(link.get('from') ?? '');
+const here = () => linkFrom ? Promise.resolve({ ...linkFrom, heading: null }) : lastFix && now() - lastFix.t < 60 ? Promise.resolve(lastFix) : new Promise((ok, no) => navigator.geolocation ? navigator.geolocation.getCurrentPosition(({ coords: c }) => ok(lastFix = { lat: c.latitude, lon: c.longitude, speed: null, heading: null, acc: c.accuracy, t: now() }), e => no(new Error(e.code === 1 ? 'Location is off for this site. Allow it, then try again.' : "Can't get your location yet. Try again outside.")), { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 }) : no(new Error('This browser has no location.')));
 const line = (title, detail, side = '') => { const b = document.createElement('button'), l = document.createElement('span'); l.textContent = title; l.append(Object.assign(document.createElement('small'), { textContent: detail })); b.append(l, Object.assign(document.createElement('small'), { textContent: side, style: 'flex:none' })); return b; };
 let looking = 0, chosen = null;
 
@@ -782,7 +784,7 @@ $('go').onsubmit = async e => {
     if (me !== looking) return;
     $('dMsg').textContent = list.length ? '' : 'Nothing found. Try the street address with the town, or paste coordinates or a maps link.';
     $('dList').replaceChildren(...list.map(p => { const b = line(p.name, p.detail, near ? longWay(metres(p, near)) : ''); b.onclick = () => openRoute(p); return b; }));
-    if (list.length === 1 && list[0].detail === 'Coordinates') openRoute(list[0]);
+    if (list.length === 1) openRoute(list[0]);
   } catch (err) { if (me === looking) $('dMsg').textContent = err.message; }
 };
 
@@ -840,3 +842,4 @@ document.addEventListener('visibilitychange', () => {
   if (VOICE && settings.listen && !mic?.alive()) { stopMic(); startMic(run); }
   if (mode === 'live' && settings.camera && (!stream || stream.getVideoTracks().some(t => t.readyState === 'ended'))) { begin('live', trip); }
 });
+if (link.get('to')) { $('q').value = link.get('to'); $('go').requestSubmit(); }
