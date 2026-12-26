@@ -5,7 +5,7 @@ import { db } from './store.js';
 
 const SIZE = 0.05, FRESH = 90 * 864e5;
 const SERVERS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
-const KEEP = ['highway', 'name', 'ref', 'oneway', 'junction', 'surface', 'direction', 'stop', 'traffic_calming', 'railway', 'traffic_signals:direction'];
+const KEEP = ['highway', 'name', 'ref', 'oneway', 'junction', 'surface', 'maxspeed', 'direction', 'stop', 'traffic_calming', 'railway', 'traffic_signals:direction'];
 const trim = t => { const o = {}; for (const k of KEEP) if (t?.[k]) o[k] = t[k]; return o; };
 
 export const tileOf = (lat, lon) => `${Math.floor(lat / SIZE)}_${Math.floor(lon / SIZE)}`;

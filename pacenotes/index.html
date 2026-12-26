@@ -16,36 +16,63 @@
 <div id="drive" hidden>
   <canvas id="map" aria-hidden="true"></canvas>
   <video id="video" playsinline muted autoplay></video>
+  <canvas id="lens" aria-hidden="true"></canvas>
   <div id="card">
     <div id="next"><svg id="glyph" viewBox="0 0 100 100" aria-hidden="true"></svg><div><div id="what"></div><div id="more"></div><div id="far"></div></div></div>
     <div id="then"></div>
   </div>
-  <div id="side"><button id="bNotes">Notes</button><button id="bSet">Settings</button><button id="bStop">Stop</button></div>
+  <div id="side"><button id="bView" hidden>Camera</button><button id="bNotes">Notes</button><button id="bSet">Settings</button><button id="bStop">Stop</button></div>
   <div id="said" aria-live="off"></div>
   <div id="osm">© OpenStreetMap contributors</div>
-  <div id="foot"><div id="speed">--<small> mph</small></div><div id="info"><b></b><span></span></div><button id="mark" class="go">Mark</button></div>
+  <div id="foot"><div id="speed">--<small> mph</small></div><div id="limit" hidden><small>SPEED<br>LIMIT</small><b></b></div><div id="info"><b></b><span></span></div><button id="mark" class="go">Mark</button></div>
 </div>
 
 <div id="intro" class="page"><div>
   <h1>Pace Notes</h1>
-  <p>Reads the road ahead and calls the corners before you reach them, like a rally co-driver.</p>
+  <p>Reads the road ahead and calls the corners before you reach them, like a rally co-driver. Set a destination and it adds the turns, or just drive.</p>
   <ul>
     <li>Numbers go from <b>1, very tight</b>, to <b>6, barely a bend</b>.</li>
     <li>Tap <b>Mark</b> to record your own note at that spot. It plays before you get there next time.</li>
     <li>Calls come from map data, and maps can be wrong. No call never means a clear road.</li>
     <li>Drive to what you can see and keep to the speed limit. Set it up before you move off.</li>
   </ul>
-  <div class="row"><button id="bGo" class="go">Start driving</button><button id="bDemo">Try the demo</button></div>
+  <form id="go" class="row"><input id="q" type="search" enterkeyhint="search" autocomplete="off" aria-label="Where to?" placeholder="Where to? Address or place"><button class="go">Route</button></form>
+  <div class="chips" id="recent"></div>
+  <div class="row"><button id="bGo">Just drive</button><button id="bDemo">Try the demo</button></div>
+  <div class="row"><button id="bTodo" class="on" hidden></button></div>
   <div class="row"><button id="bNotes0">My notes</button><button id="bSet0">Settings</button></div>
   <p class="quiet" id="offline">Saving the app to this phone…</p>
-  <p class="quiet">Your location goes only to the OpenStreetMap road server, as the map square you're in. Notes, recordings and video stay on this phone.</p>
+  <p class="quiet">Free map servers see the map square you're in. If you set a destination, they also see your search, start and end. Notes, recordings and video never leave the phone.</p>
+</div></div>
+
+<div id="review" class="page" hidden><div>
+  <h1 id="rTitle"></h1>
+  <p class="quiet">Type what each one is, or use the microphone on the keyboard. A spot with no name stays quiet.</p>
+  <p id="rMsg" class="quiet" role="status"></p>
+  <div id="rList"></div>
+  <div class="row"><button id="rSave" class="go">Save names</button><button id="rLater">Finish later</button></div>
+</div></div>
+<template id="rCard"><section class="spot"><canvas></canvas><div><b></b><small></small><input maxlength="120" autocomplete="off" autocapitalize="sentences" placeholder="Left 6, pothole, gravel"><div class="row"><button class="hear">Hear what I said</button><button class="mine">Use my voice</button><button class="more">More</button><button class="bad">Delete</button></div></div></section></template>
+
+<div id="dest" class="page" hidden><div>
+  <div class="head"><h1 id="dTitle"></h1><button id="dBack">Back</button></div>
+  <p id="dMsg" class="quiet" role="status"></p>
+  <div id="dList" class="list"></div>
+  <div id="dRoute" hidden>
+    <canvas id="dMap" aria-hidden="true"></canvas>
+    <p id="dSum"></p><p id="dCount" class="quiet"></p>
+    <div class="row"><button id="dGo" class="go">Start route</button></div>
+    <h2>Pace notes on this route</h2>
+    <ol id="dNotes"></ol><p id="dMore" class="quiet"></p>
+    <p class="quiet">Route by OSRM, map © OpenStreetMap contributors. It doesn't know about traffic or closures.</p>
+  </div>
 </div></div>
 
 <div id="notes" class="page" hidden><div>
   <div class="head"><h1>My notes</h1><button id="nDone">Done</button></div>
   <div class="row"><button id="nAdd" class="go">Add on the map</button><button id="nOut">Back up</button><label class="btn" style="display:flex;align-items:center">Restore<input id="nIn" type="file" accept=".json,application/json" hidden></label></div>
   <p id="nMsg" class="quiet"></p>
-  <div id="list"></div>
+  <div id="list" class="list"></div>
 </div></div>
 
 <div id="edit" class="page" hidden><div>
@@ -79,14 +106,17 @@
   <label class="f"><span>Speaker delay: <b id="vDelay"></b><small>Raise it if Bluetooth makes calls late or clips the first word</small></span><input id="sDelay" type="range" min="0" max="2" step="0.1"></label>
   <label class="f"><span>Style</span><select id="sPlain"><option value="">Rally: left 3</option><option value="1">Plain: medium left</option></select></label>
   <label class="f"><span>Call corners</span><select id="sGent"><option value="6">All of them, 1 to 6</option><option value="5">1 to 5</option><option value="4">1 to 4</option><option value="3">Only tight ones, 1 to 3</option></select></label>
+  <label class="f"><span>Crests, dips and steep hills</span><input id="sHills" type="checkbox"></label>
   <label class="f"><span>Signs, lights and bumps</span><input id="sSigns" type="checkbox"></label>
   <label class="f"><span>Distances</span><select id="sUnit"><option value="ft">Feet</option><option value="m">Meters</option></select></label>
+  <input id="sListen" type="checkbox" hidden>
   <h2>Voice</h2>
   <label class="f"><span>Voice</span><select id="sVoice" style="max-width:60%"></select></label>
   <label class="f"><span>Speed: <b id="vRate"></b></span><input id="sRate" type="range" min="0.8" max="1.5" step="0.05"></label>
   <div class="row"><button id="sTest">Hear it</button></div>
   <h2>Camera</h2>
-  <label class="f"><span>Use the camera<small>Finds stop signs and lights missing from the map and saves them as notes. Calls out people, bikes and animals in your path when it sees them. Uses more battery.</small></span><input id="sCam" type="checkbox"></label>
+  <label class="f"><span>Use the camera<small>Watches the lane, reads road signs, and spots traffic lights, cones and things in the road. Mount the phone sideways with a clear view. The first time, it downloads about 17 MB and tunes itself to the phone. Uses more battery.</small></span><input id="sCam" type="checkbox"></label>
+  <p id="sTuned" class="quiet"></p>
   <h2>Offline roads</h2>
   <p class="quiet">Roads you drive are saved by themselves. Before a trip with no signal, save the area on Wi-Fi: about 17 miles across, around where you are.</p>
   <div class="row"><button id="sArea">Save roads around me</button></div>

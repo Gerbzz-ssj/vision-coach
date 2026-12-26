@@ -117,9 +117,11 @@ export class Path {
   pts = [];             // { x, y, s, id, w } for each map node
   end = null;           // 'junction', 'roundabout', 'dead end', or null = more map to come
   features = [];
+  slopes = [];          // crests, dips and hills, from hills.js
 
   constructor(roads, m) {
     this.roads = roads;
+    if (!m) return;       // a route fills itself in
     // A little road behind us, so a corner we're already in is still measured properly.
     const { w, dir } = m, back = [];
     let i = dir > 0 ? m.i : m.i + 1, len = 0;
@@ -142,6 +144,7 @@ export class Path {
 
   extend(toS) {
     if (this.end || this.length >= toS) return;
+    toS += 300;                              // in good-sized pieces: every piece is measured afresh
     let { w, i, dir } = this;
     while (this.length < toS) {
       i += dir;
@@ -164,16 +167,24 @@ export class Path {
 
   analyse() {
     this.line = resample(this.pts);
-    this.features = [...corners(this.line), ...hazards(this)].sort((a, b) => a.s - b.s);
+    this.features = [...corners(this.line).filter(f => !this.covered?.(f)), ...hazards(this), ...this.extra?.() ?? [], ...this.slopes].sort((a, b) => a.s - b.s);
+    this.stamp = (this.stamp ?? 0) + 1;
+  }
+
+  /** Forget road that's well behind us, so a long drive stays quick. */
+  trim(s) {
+    const k = this.pts.findIndex(p => p.s >= s - 600) - 1;
+    if (k > 0 && this.pts[k].s - this.pts[0].s > 1200) { this.pts.splice(0, k); this.analyse(); }
   }
 
   /** Where a GPS point sits on the line, looking near `guess`. */
-  locate(x, y, guess = null) {
+  locate(x, y, guess = null, heading = null) {
     let best = null;
     for (let k = 1; k < this.pts.length; k++) {
       const a = this.pts[k - 1], b = this.pts[k];
       if (guess !== null && (b.s < guess - 80 || a.s > guess + 200)) continue;
       const p = project(x, y, a, b);
+      if (heading !== null && p.d < 80 && Math.abs(turn(heading, Math.atan2(b.x - a.x, b.y - a.y))) > 75 * rad) continue;     // the other way along a road used twice
       if (!best || p.d < best.d) best = { d: p.d, s: a.s + p.t * (b.s - a.s), heading: Math.atan2(b.x - a.x, b.y - a.y), w: b.w };
     }
     return best;
@@ -181,8 +192,8 @@ export class Path {
 
   point(s) {
     const p = this.pts;
-    let k = p.findIndex(q => q.s >= s);
-    if (k < 1) k = k === 0 ? 1 : p.length - 1;
+    let k = 1, hi = p.length - 1;
+    while (k < hi) { const m = (k + hi) >> 1; if (p[m].s >= s) hi = m; else k = m + 1; }
     const a = p[k - 1], b = p[k], t = clamp((s - a.s) / (b.s - a.s || 1), 0, 1);
     return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, heading: Math.atan2(b.x - a.x, b.y - a.y), w: b.w };
   }
@@ -191,9 +202,9 @@ export class Path {
 const STEP = 4;
 /** Even 4 m steps, lightly smoothed: map roads are straight pieces joined at sharp angles. */
 function resample(pts) {
-  const n = Math.max(2, Math.floor(pts.at(-1).s / STEP) + 1), raw = [];
+  const s0 = Math.ceil(pts[0].s / STEP) * STEP, n = Math.max(2, Math.floor((pts.at(-1).s - s0) / STEP) + 1), raw = [];
   for (let i = 0, k = 1; i < n; i++) {
-    const s = i * STEP;
+    const s = s0 + i * STEP;
     while (k < pts.length - 1 && pts[k].s < s) k++;
     const a = pts[k - 1], b = pts[k], t = (s - a.s) / (b.s - a.s || 1);
     raw.push([a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t]);
@@ -205,7 +216,7 @@ function resample(pts) {
       const q = i + j, m = clamp(q, 0, n - 1), r = raw[m], o = q === m ? r : [2 * r[0] - raw[clamp(2 * m - q, 0, n - 1)][0], 2 * r[1] - raw[clamp(2 * m - q, 0, n - 1)][1]], w = g[Math.abs(j)];
       x += o[0] * w; y += o[1] * w; sum += w;
     }
-    return { x: x / sum, y: y / sum, s: i * STEP, k: 0 };
+    return { x: x / sum, y: y / sum, s: s0 + i * STEP, k: 0 };
   });
   const D = 2;
   for (let i = D; i < n - D; i++) {
@@ -284,7 +295,7 @@ function hazards(path) {
       if (b === false && a === true) add('surface', pts[i - 1], 'onto pavement');
     }
   }
-  if (path.end) add(path.end === 'roundabout' ? 'roundabout' : path.end === 'junction' ? 'junction' : 'end', pts.at(-1), path.end === 'dead end' ? 'road ends' : path.end);
+  if (path.end && path.end !== 'arrive') add(path.end === 'roundabout' ? 'roundabout' : path.end === 'junction' ? 'junction' : 'end', pts.at(-1), path.end === 'dead end' ? 'road ends' : path.end);
   return out;
 }
 
@@ -292,7 +303,7 @@ function hazards(path) {
 
 /** Turns GPS fixes into "this far along this road". Between fixes it carries on at the last speed. */
 export class Follower {
-  path = null; s = 0; v = 0; cruise = 0; t = 0; heading = null; misses = 0; onRoad = false; last = null;
+  path = null; s = 0; v = 0; cruise = 0; t = 0; heading = null; misses = 0; onRoad = false; last = null; route = null; off = 0;
   constructor(roads, ahead = 1600) { this.roads = roads; this.ahead = ahead; }
 
   fix({ lat, lon, speed, heading, acc = 10, t }) {
@@ -311,6 +322,7 @@ export class Follower {
     if (!this.last || Math.hypot(x - this.last.x, y - this.last.y) > 4 || this.v > 2) this.last = { x, y, t };
     if (heading !== null) this.heading = heading;
 
+    if (this.route && this.onRoute(x, y, heading, acc, t)) return;
     if (this.path) {
       const p = this.path.locate(x, y, this.at(t));
       const ok = p && p.d < Math.max(20, acc * 1.6) && (heading === null || Math.abs(turn(heading, p.heading)) < 55 * rad);
@@ -321,6 +333,7 @@ export class Follower {
         this.s = Math.abs(p.s - guess) > 40 ? p.s : guess + (p.s - guess) * 0.6;
         this.t = t;
         this.path.extend(this.s + this.ahead);
+        this.path.trim(this.s);
         this.onRoad = true;
         return;
       }
@@ -339,6 +352,21 @@ export class Follower {
     this.onRoad = true;
   }
 
+  /** Following a set route. False = we're off it; the ordinary road-following takes over until we're back. */
+  onRoute(x, y, heading, acc, t) {
+    const r = this.route, on = this.path === r, p = r.locate(x, y, on ? this.at(t) : null, heading);
+    if (p && p.d < Math.max(28, Math.min(acc * 1.6, 60)) && (heading === null || Math.abs(turn(heading, p.heading)) < 65 * rad)) {
+      const guess = this.at(t);
+      this.s = !on || Math.abs(p.s - guess) > 40 ? p.s : guess + (p.s - guess) * 0.6;
+      Object.assign(this, { path: r, t, off: 0, misses: 0, onRoad: true });
+      return true;
+    }
+    this.off++;
+    if (on && this.off < 3) { this.s = this.at(t); this.t = t; return true; }       // mid-turn, or one bad fix
+    if (on) this.path = null;
+    return false;
+  }
+
   at(t) { return this.s + this.v * clamp(t - this.t, 0, 4); }
   /** Speed to plan calls with: slow in a hairpin doesn't mean slow for the next corner. */
   get pace() { return Math.max(this.v, this.cruise * 1.05); }
@@ -355,6 +383,12 @@ export function cornerText(c, plain, short) {
   if (short) return name;
   return [c.mods.includes('long') && 'long', name, c.mods.find(m => m !== 'long')].filter(Boolean).join(' ');
 }
+/** "half a mile", "800 feet": for turns, which are called further ahead. */
+export function longDistance(m, unit) {
+  if (unit === 'm') return m < 950 ? `${Math.max(1, Math.round(m / 100)) * 100} meters` : `${(m / 1000).toFixed(1).replace('.0', '')} kilometers`;
+  const q = Math.round(m / 402.3);
+  return m < 330 ? `${distance(m, 'ft')} feet` : q <= 1 ? 'a quarter mile' : q === 2 ? 'half a mile' : q === 3 ? 'three quarters of a mile' : q === 4 ? '1 mile' : `${(m / 1609).toFixed(1).replace('.0', '')} miles`;
+}
 export const say = (f, plain, short) => f.type === 'corner' ? cornerText(f, plain, short) : f.text;
 
 /** Spoken distance, rounded the way a person would. */
@@ -368,6 +402,7 @@ export function distance(m, unit) {
 
 /** Speed a relaxed driver carries through a corner (0.3 g sideways), or for a stop, zero. */
 function calmSpeed(f) {
+  if (f.type === 'turn') return f.kind === 'turn' || f.kind === 'roundabout' ? 5 : f.kind === 'exit' ? 16 : f.kind === 'arrive' ? 3 : null;
   if (f.type === 'corner') return Math.sqrt(3 * f.radius);
   if (/stop|junction|end|lights|roundabout|rail|yield/.test(f.kind ?? '')) return 0;
   return null;
@@ -380,7 +415,7 @@ function calmSpeed(f) {
 export function clearBy(f, v, lead) {
   const vc = calmSpeed(f) ?? (f.type === 'note' ? v * 0.6 : v);      // your own notes: assume some slowing
   const brake = vc < v ? (v * v - vc * vc) / (2 * 2.2) : 0;
-  return v * lead + Math.min(brake, 260);
+  return f.clear ?? v * lead + Math.min(brake, 260);
 }
 
 /** "Left 4 into right 3, 200, left 2" */
@@ -403,9 +438,9 @@ export function plan(features, s, v, o) {
   for (let i = 0; i < features.length && features[i].s - s < horizon;) {
     const group = [features[i++]];
     // Recordings are always their own call.
-    while (!group[0].audio && i < features.length && group.length < 3 && !features[i].audio &&
+    while (!group[0].audio && !group[0].solo && i < features.length && group.length < 3 && !features[i].audio && !features[i].solo &&
            Math.max(0, features[i].s - group.at(-1).end) <= Math.max(25, v * 4)) group.push(features[i++]);
-    const text = join(group, plain, unit);
+    const text = group[0].about ? `in ${longDistance(group[0].about.s - s, unit)}, ${group[0].text}` : join(group, plain, unit);
     const dur = group[0].audio ? group[0].seconds : seconds(text);
     calls.push({ group, text: cap(text), dur, s: group[0].s, clear: group[0].here ? 0 : clearBy(group[0], v, lead), here: !!group[0].here });
   }
@@ -431,7 +466,7 @@ export function due(calls, v, o) {
     if (c.start > 0.05) { if (c.here) continue; return { call: null, skipped }; }
     if (c.here) return { call: { ...c, call: c.text, parts: c.group }, skipped };
     if (c.dur + delay + 1 > c.reach) {
-      const f = c.group[0], text = cap(say(f, plain, true)), dur = f.audio ? f.seconds : seconds(text);
+      const f = c.group[0], text = f.about ? c.text : cap(say(f, plain, true)), dur = f.audio ? f.seconds : seconds(text);
       if (dur + delay > c.reach + 0.3) { skipped.push(f); continue; }
       return { call: { ...c, call: text, dur, parts: [f], late: true }, skipped };
     }
@@ -443,7 +478,7 @@ export function due(calls, v, o) {
       dur = seconds(text);
     }
     // Called unusually early (a busy stretch follows): say how far off it is.
-    if (!group[0].audio && c.reach - dur > 11) text = `In ${distance(Math.max(c.reach * Math.max(v, 1) - v * (dur + delay), 10), unit)} ${unit === 'm' ? 'meters' : 'feet'}, ${text[0].toLowerCase()}${text.slice(1)}`;
+    if (!group[0].audio && !group[0].about && c.reach - dur > 11) text = `In ${distance(Math.max(c.reach * Math.max(v, 1) - v * (dur + delay), 10), unit)} ${unit === 'm' ? 'meters' : 'feet'}, ${text[0].toLowerCase()}${text.slice(1)}`;
     return { call: { ...c, call: text, dur, parts: group }, skipped };
   }
   return { call: null, skipped };
@@ -458,16 +493,16 @@ export class CoDriver {
 
   /** Your notes and camera finds that sit on the road ahead, in the direction we're driving. */
   place(notes, stamp) {
-    const { path, roads } = this.f, key = `${stamp}:${path.pts.length}:${path.pts[0].id}`;
+    const { path, roads } = this.f, key = `${stamp}:${path.stamp}`;
     if (this.key === key && this.keyPath === path) return this.merged;
     this.key = key; this.keyPath = path;
     const mine = [];
     for (const n of notes) {
-      const [x, y] = roads.flat.xy(n.lat, n.lon), p = path.locate(x, y);
+      const [x, y] = roads.flat.xy(n.lat, n.lon), p = path.locate(x, y, null, n.both ? null : n.heading);
       if (!p || p.d > 22 || (!n.both && Math.abs(turn(n.heading, p.heading)) > 70 * rad)) continue;
-      mine.push({ type: 'note', kind: n.kind ?? '', id: n.id, text: (n.text || 'note') + (n.length > 30 && !n.audio ? `, for ${distance(n.length, this.o.unit ?? 'ft')} ${this.o.unit === 'm' ? 'meters' : 'feet'}` : ''), s: p.s, end: p.s + (n.length || 0), apex: p.s, audio: !!n.audio, seconds: n.seconds, here: !!n.here, replace: !!n.replace, seen: !!n.seen });
+      mine.push({ type: 'note', kind: n.kind ?? '', id: n.id, text: (n.text || 'note') + (n.length > 30 && !n.audio ? `, for ${distance(n.length, this.o.unit ?? 'ft')} ${this.o.unit === 'm' ? 'meters' : 'feet'}` : ''), s: p.s, end: p.s + (n.length || 0), apex: p.s, audio: !!n.audio, seconds: n.seconds, here: !!n.here, replace: n.replace, side: /\b(left|right)\b/i.exec(n.text ?? '')?.[1].toLowerCase(), seen: !!n.seen });
     }
-    const auto = path.features.filter(f => !mine.some(n => (n.replace && f.s > n.s - 25 && f.s < Math.max(n.end, n.s + 40)) || (n.seen && n.kind === f.kind && Math.abs(n.s - f.s) < 60)));
+    const auto = path.features.filter(f => !mine.some(n => (n.replace && (n.replace !== 'same' || f.side === n.side) && f.s > n.s - (n.replace === 'same' ? 60 : 25) && f.s < Math.max(n.end, n.s + 40)) || (n.seen && n.kind === f.kind && Math.abs(n.s - f.s) < 60)));
     return this.merged = [...auto, ...mine].sort((a, b) => a.s - b.s);
   }
 

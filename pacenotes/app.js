@@ -1,6 +1,10 @@
-import { CameraModel, tileMap } from '../core.js';
-import { CoDriver, Flat, Follower, Path, PretendDrive, Roads, distance, metres, say, turn } from './road.js';
-import { Eyes, known } from './eyes.js';
+import { RELOADED, VOICE } from './config.js';
+import { CoDriver, Flat, Follower, Path, PretendDrive, Roads, clamp, longDistance, metres, say, turn } from './road.js';
+import { CONE, LIGHT, known } from './eyes.js';
+import { Hills, hillNotes, profile } from './hills.js';
+import { toPixel } from './look.js';
+import { RoutePath, along, route as findRoute, search } from './route.js';
+import { Vision } from './vision.js';
 import { Maps } from './maps.js';
 import { db, saveSettings, settings } from './store.js';
 import * as audio from './audio.js';
@@ -11,10 +15,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const rad = Math.PI / 180, FT = 3.28084;
 const HUE = { 1: '#ff5a4a', 2: '#ff8436', 3: '#ffb021', 4: '#ffe25a', 5: '#b9e86c', 6: '#7ed9a4' };
-const hue = f => f.type === 'corner' ? HUE[f.grade] : f.type === 'note' && !f.seen ? '#7cc4ff' : '#f1f1ee';
+const hue = f => f.type === 'corner' ? HUE[f.grade] : f.type === 'turn' || (f.type === 'note' && !f.seen) ? '#7cc4ff' : '#f1f1ee';
 
 let maps = new Maps(), notes = [], stamp = 0, follower = null, driver = null, mode = '', run = 0;
 let lastFix = null, gpsText = '', wakeAt = 0, watch = null, lock = null, demo = null, camText = '';
+let trip = null, hills = new Hills(), slope = null;         // trip = { to, path } while a destination is set
 
 // ---------------------------------------------------------------- Offline copy of the app
 
@@ -22,7 +27,7 @@ let lastFix = null, gpsText = '', wakeAt = 0, watch = null, lock = null, demo = 
   try {
     await navigator.serviceWorker.register('sw.js');
     await navigator.serviceWorker.ready;
-    if (!crossOriginIsolated && !mode && !sessionStorage.pnReloaded) { sessionStorage.pnReloaded = 1; location.reload(); return; }
+    if (!crossOriginIsolated && !mode && !sessionStorage[RELOADED]) { sessionStorage[RELOADED] = 1; location.reload(); return; }
     $('offline').textContent = 'Saved on this phone. It works without a signal on roads it has seen or saved.';
     navigator.storage?.persist?.().catch(() => {});
   } catch (e) { $('offline').textContent = `Couldn't save for offline use (${e.message ?? 'not supported here'}).`; }
@@ -41,6 +46,8 @@ async function dropNote(id) { notes = notes.filter(n => n.id !== id); stamp++; a
 
 const want = f => f.type === 'corner' ? f.grade <= settings.gentlest
   : f.type === 'note' ? (!f.seen || settings.signs)
+  : f.type === 'turn' ? true
+  : /crest|dip|hill/.test(f.kind) ? settings.hills
   : f.kind === 'end' ? mapGoesOn(f) : /junction|roundabout|surface/.test(f.kind) || settings.signs;
 /** "Road ends" only counts where we've actually loaded the map past it. */
 function mapGoesOn(f) { const p = follower.path.point(f.s), r = follower.roads, [a, b] = r.flat.ll(p.x + Math.sin(p.heading) * 60, p.y + Math.cos(p.heading) * 60); return mode === 'demo' || maps.has(a, b); }
@@ -49,6 +56,10 @@ const options = {
   get lead() { return settings.lead; }, get plain() { return !!settings.plain; }, get unit() { return settings.unit; },
   get delay() { return settings.delay; }, seconds: t => audio.seconds(t),
 };
+
+/** Spots without a name yet stay quiet. */
+let liveAt = -1, liveNotes = [];
+const live = () => { if (liveAt !== stamp) { liveAt = stamp; liveNotes = notes.filter(n => n.text || n.audio); } return liveNotes; };
 
 async function perform(call) {
   const f = call.parts[0], n = f.audio && notes.find(x => x.id === f.id);
@@ -62,14 +73,32 @@ function fix(p) {
   lastFix = p;
   if (mode === 'live') {
     maps.want(p.lat, p.lon);
-    if (p.speed > 6 && p.heading !== null) for (const d of [2500, 5500]) {
+    if (trip && follower.path === trip.path) for (const [a, b] of along(trip.path, follower.s, 9000)) maps.want(a, b);
+    else if (p.speed > 6 && p.heading !== null) for (const d of [2500, 5500]) {
       const [a, b] = new Flat(p.lat, p.lon).ll(Math.sin(p.heading) * d, Math.cos(p.heading) * d);
       maps.want(a, b);
     }
-    if (follower.roads !== maps.roads) { follower.roads = maps.roads; follower.path = null; }
+    if (follower.roads !== maps.roads) { follower.roads = maps.roads; if (follower.path !== trip?.path) follower.path = null; }
   }
   follower.fix(p);
+  climb();
 }
+
+/** Crests, dips and steep hills for the next mile, and the slope we're on. */
+let climbed = null;
+function climb(force) {
+  const path = follower.path;
+  if (!settings.hills || !path) { slope = null; return; }
+  if (force || climbed?.path !== path || follower.s - climbed.s > 250 || follower.s < climbed.s) {
+    const g = profile(path, hills, Math.max(path.pts[0].s, follower.s - 150), follower.s + 1500);
+    climbed = { path, s: follower.s, g };
+    const notes = hillNotes(g);
+    if (notes.length || path.slopes.length) { path.slopes = notes; path.analyse(); }
+  }
+  const g = climbed.g[Math.round((follower.s - climbed.g[0]?.s) / 10)];
+  slope = g ? g.grade : null;
+}
+hills.onTile = () => { if (mode && follower?.path) climb(true); };
 
 function startGps() {
   gpsText = 'Waiting for GPS';
@@ -88,11 +117,13 @@ function stop() {
   audio.hush();
   stopCamera();
   lock?.release().catch(() => {}); lock = null;
-  if (memo) { memo.rec?.stop(); memo = null; paintMark(); }
+  if (memo) { memo.rec?.stop(); memo = null; }
+  stopMic(); clearTimeout(openTimer); open = null; paintMark(); earText = ''; climbed = null; slope = null; warn.length = 0;
 }
 
-async function begin(kind) {
+async function begin(kind, to = null) {
   stop();
+  trip = to;
   const me = run;
   mode = kind;
   await notesReady;
@@ -105,36 +136,143 @@ async function begin(kind) {
     demo = new PretendDrive(path, { limit: 13.4, wander: 3 });
     demo.s = 600; demo.v = 9;
   } else {
-    if (lastFix && maps.roads.flat && metres(maps.roads.flat, lastFix) > 1e5) maps = new Maps();
+    if (!trip && lastFix && maps.roads.flat && metres(maps.roads.flat, lastFix) > 1e5) maps = new Maps();
     follower = new Follower(maps.roads);
+    if (trip) { follower.route = trip.path; trip.askedAt = now(); }
     startGps();
   }
   if (me !== run) return;
-  maps.onTile = () => { const p = mode === 'live' && follower.path; if (p?.end) { p.end = null; p.extend(Math.max(p.length + 1, follower.s + follower.ahead)); } };
+  maps.onTile = () => { trip?.path.attach(maps.roads); const p = mode === 'live' && follower.path; if (p?.end && !p.isRoute) { p.end = null; p.extend(Math.max(p.length + 1, follower.s + follower.ahead)); } };
   driver = new CoDriver(follower, options);
   $('intro').hidden = true; $('drive').hidden = false;
   $('bStop').textContent = kind === 'demo' ? 'End demo' : 'Stop';
   keepAwake();
+  if (VOICE && settings.listen) startMic(me);
   if (kind === 'live' && settings.camera) startCamera(me);
+  paintView();
   let n = 0;
   while (me === run) {
     const t = now();
     try {
       if (demo && mode === 'demo') { const p = demo.step(t); if (p) fix(p); if (demo.s > demo.path.length - 80) { demo.s = 600; follower.path = null; } }
-      if (!memo) driver.update(t, notes, stamp, perform, want);
+      if (!open && !memo) { speakWarnings(t); driver.update(t, live(), stamp, perform, want); }
+      if (trip && mode === 'live') followTrip(t, me);
       if (n++ % 2 === 0 && !document.hidden && $('drive').offsetParent !== undefined) paint(t);
     } catch (e) { console.error(e); gpsText = `Problem: ${e.message}`; }
     await sleep(80);
   }
 }
+
+/** Short warnings from the camera go in between the pace notes, or not at all if they've gone stale. */
+const warn = [];
+function speakWarnings(t) {
+  while (warn.length && t - warn[0].t > 2.5) warn.shift();
+  if (!warn.length || driver.busy) return;
+  const { text } = warn.shift(), said = cap(text);
+  driver.busy = true;
+  caption(said);
+  audio.speak(said).then(() => { driver.busy = false; });
+}
+
+/** Arrived, or off the route for good? */
+function followTrip(t, me) {
+  const on = follower.path === trip.path;
+  if (on && follower.s > trip.path.length - 35) {
+    const { to } = trip;
+    trip = null; follower.route = null; follower.path = null;
+    warn.push({ text: `You've arrived at ${/^\d/.test(to.name) ? 'your destination' : to.name}`, t: t + 8 });
+    return;
+  }
+  if (on || follower.off < 5 || follower.v < 3 || t - trip.askedAt < 15 || !lastFix || trip.asking) return;
+  const mine = trip;
+  mine.asking = true; mine.askedAt = t;
+  findRoute(lastFix, mine.to, lastFix.heading === null ? null : lastFix.heading / rad).then(r => {
+    if (me !== run || trip !== mine || follower.path === mine.path) return;
+    mine.path = new RoutePath(maps.roads, r);
+    mine.path.attach(maps.roads);
+    follower.route = mine.path; follower.off = 0; gpsText = '';
+    warn.push({ text: 'New route', t: now() });
+  }, e => { if (trip === mine) gpsText = `Off the route. ${e.message}`; }).finally(() => { mine.asking = false; });
+}
 async function keepAwake() { try { if (mode && document.visibilityState === 'visible') lock = await navigator.wakeLock?.request('screen'); } catch {} }
 
-// ---------------------------------------------------------------- Mark: pin this spot, record a note
+// ---------------------------------------------------------------- "Mark": by voice, or the button
 
+let mic = null, ear = null, earText = '', open = null, openTimer;
+const todo = () => notes.filter(n => n.todo);
+
+function earWorker() {
+  if (ear) return ear.ready;
+  const w = new Worker('ears-worker.js', { type: 'module' });
+  ear = { w };
+  ear.ready = new Promise((ok, no) => {
+    w.onerror = e => no(new Error(e.message || 'listener failed'));
+    w.onmessage = ({ data: m }) => {
+      if (m.type === 'ready') ok();
+      else if (m.type === 'failed') { no(new Error(m.why)); earText = `Can't listen: ${m.why}`; }
+      else if (!mode) return;
+      else if (m.type === 'mark') flag(m.ago);
+      else if (m.type === 'words') named(m);
+    };
+  });
+  return ear.ready;
+}
+
+async function startMic(me) {
+  try {
+    earText = 'Getting ready to listen';
+    const l = await audio.listen(pcm => { if (ear && mode) ear.w.postMessage({ pcm }, [pcm.buffer]); });
+    if (me !== run) { l.stop(); return; }
+    mic = l;
+    await earWorker();
+    if (me === run) earText = 'Say “mark”';
+  } catch (e) {
+    if (me !== run) return;
+    ear?.w.terminate(); ear = null; stopMic();
+    earText = e.name === 'NotAllowedError' ? 'Microphone is off, use the button' : `Can't listen: ${e.message}`;
+  }
+}
+function stopMic() { mic?.stop(); mic = null; }
+
+/** Pin where the car was when the word began. */
+function flag(ago) {
+  if (open) return;
+  if (!lastFix) { audio.beep(false); caption('No GPS yet, nothing marked'); return; }
+  let { lat, lon, heading } = lastFix, near = '';
+  if (follower.path) {
+    const s = Math.max(0, follower.at(now()) - follower.v * ago), p = follower.path.point(s), c = driver.upcoming.find(f => f.type === 'corner' && f.end > s);
+    [lat, lon] = follower.roads.flat.ll(p.x, p.y);
+    heading = p.heading;
+    if (c && c.s - s < 250) near = `${c.s > s + 15 ? 'just before' : 'at'} ${say(c, settings.plain)}`;
+  }
+  open = { id: uid(), lat, lon, heading: heading ?? 0, both: heading === null, text: '', road: follower.road, near, at: Date.now(), todo: true };
+  driver.called.push({ id: open.id, t: now() });            // don't play it straight back
+  audio.beep();
+  caption('Marked. What is it?');
+  paintMark();
+  saveNote(open).catch(e => caption(`Not saved: ${e.message}`));
+  clearTimeout(openTimer);
+  openTimer = setTimeout(() => named({ text: '', spoke: false }), 9000);         // in case the listener never answers
+}
+
+/** What you said after it. A clear note is used from now on; anything else waits for the review. */
+async function named({ text, spoke, clip }) {
+  if (!open) return;
+  clearTimeout(openTimer);
+  const n = open;
+  if (text) { n.text = text; if (/^(long |short )?(left|right|hairpin|square)\b/i.test(text)) n.replace = 'same'; }
+  if (clip) n.clip = { ...audio.wav(clip), id: uid() };
+  try { await saveNote(n); } catch (e) { caption(`Not saved: ${e.message}`); }
+  const reply = text ? `${text}, saved` : spoke ? 'Marked. Name it later' : 'Marked';
+  caption(reply);
+  await audio.speak(reply);
+  open = null;
+  paintMark();
+}
+function paintMark() { $('mark').className = open || memo ? 'rec' : 'go'; $('mark').textContent = open ? 'Listening' : memo ? 'Save' : 'Mark'; }
+/** Without voice, Mark pins the spot and records a note until you tap Save. */
 let memo = null;
-function paintMark() { $('mark').className = memo ? 'rec' : 'go'; $('mark').textContent = memo ? 'Save' : 'Mark'; }
-
-$('mark').onclick = async () => {
+async function memoMark() {
   audio.unlock();
   if (memo) { memo.finish(); return; }
   if (!lastFix) { caption('No GPS yet'); return; }
@@ -156,60 +294,109 @@ $('mark').onclick = async () => {
   };
   try { mine.rec = await audio.record(12, () => mine.finish()); if (mine.ended) mine.finish(); }
   catch (e) { await done(null); if (e.name === 'NotAllowedError') caption('Microphone is off, so I saved the spot without a recording'); }
+}
+$('mark').onclick = () => {
+  if (!VOICE) return void memoMark();
+  audio.unlock();
+  if (open) return;
+  flag(0);
+  if (open) { if (mic && ear) ear.w.postMessage({ arm: true }); else named({ text: '', spoke: false }); }
 };
+
+// ---------------------------------------------------------------- After the drive: what were they?
+
+function openReview() {
+  const list = todo().sort((a, b) => a.at - b.at);
+  $('rTitle').textContent = list.length === 1 ? 'You marked 1 spot' : `You marked ${list.length} spots`;
+  $('rMsg').textContent = '';
+  $('rList').replaceChildren(...list.map((n, i) => {
+    const el = $('rCard').content.firstElementChild.cloneNode(true), q = c => el.querySelector(c), box = q('input');
+    q('b').textContent = `${i + 1}. ${n.road || 'Unnamed road'}${n.near ? ', ' + n.near : ''}`;
+    q('small').textContent = `${new Date(n.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}, ${n.both ? 'both directions' : compass(n.heading)}${n.text ? '. This is what I heard:' : n.clip ? '. I couldn\'t make out the words:' : ''}`;
+    box.value = n.text; box.id = `r${n.id}`; box.setAttribute('aria-label', `What is spot ${i + 1}?`);
+    q('.hear').hidden = q('.mine').hidden = !n.clip;
+    q('.hear').onclick = () => { audio.unlock(); audio.hush(); audio.play({ audioId: n.clip.id, audio: n.clip }).catch(() => {}); };
+    q('.mine').onclick = async () => { const { clip, todo: _, ...rest } = n; await saveNote({ ...rest, text: box.value.trim() || 'Voice note', audio: { type: clip.type, data: clip.data }, audioId: clip.id, seconds: clip.seconds }); el.remove(); left(); };
+    q('.more').onclick = () => { backTo = openReview; openEdit({ ...n, text: box.value.trim() || n.text }); };
+    q('.bad').onclick = async () => { await dropNote(n.id); el.remove(); left(); };
+    requestAnimationFrame(() => thumb(q('canvas'), n));
+    return el;
+  }));
+  show('review', true);
+  $('review').scrollTop = 0;
+}
+const left = () => { if (!todo().length) { show('review', false); paintIntro(); } };
+$('rSave').onclick = async () => {
+  audio.hush();
+  for (const n of todo()) {
+    const text = document.getElementById(`r${n.id}`)?.value.trim();
+    if (!text) continue;
+    const { todo: _, clip, ...rest } = n;
+    if (text !== n.text) delete rest.replace;
+    if (/^(long |short )?(left|right|hairpin|square)\b/i.test(text)) rest.replace = 'same';
+    await saveNote({ ...rest, text });
+  }
+  const k = todo().length;
+  if (k) { openReview(); $('rMsg').textContent = `Saved. ${k} still ${k === 1 ? 'needs' : 'need'} a name. They stay quiet until then.`; } else left();
+};
+$('rLater').onclick = () => { audio.hush(); show('review', false); paintIntro(); };
+function paintIntro() { paintPlaces(); const k = VOICE ? todo().length : 0; $('bTodo').hidden = !k; $('bTodo').textContent = `Name ${k} marked spot${k === 1 ? '' : 's'}`; }
+$('bTodo').onclick = openReview;
+notesReady.then(paintIntro);
+
+/** Little map of the spot, travel direction up. */
+function thumb(c, n) {
+  const roads = [follower?.roads, maps.roads].find(r => r?.flat && r.near(...r.flat.xy(n.lat, n.lon), 40).length);
+  if (!roads) { c.hidden = true; return; }
+  const [g, w, h] = fit(c), [x, y] = roads.flat.xy(n.lat, n.lon), k = h / 320, s = Math.sin(n.heading), q = Math.cos(n.heading);
+  drawRoads(g, roads, x, y, 260, (a, b) => [w / 2 + ((a - x) * q - (b - y) * s) * k, h / 2 - ((a - x) * s + (b - y) * q) * k], 0.9);
+  g.fillStyle = '#ffb021'; g.beginPath(); g.arc(w / 2, h / 2, 7, 0, 7); g.fill();
+}
 
 // ---------------------------------------------------------------- Camera
 
-let stream = null, detector = null;
+let stream = null, vision = null;
 const video = $('video');
-class Detector {
-  w = 416; h = 256; waiting = new Map(); id = 0;
-  canvas = Object.assign(document.createElement('canvas'), { width: 416, height: 256 });
-  ctx = this.canvas.getContext('2d', { willReadFrequently: true });
-  worker = new Worker('worker.js', { type: 'module' });
-  ready = new Promise((ok, no) => {
-    this.worker.onerror = e => no(new Error(e.message || 'worker failed'));
-    this.worker.onmessage = ({ data: d }) => {
-      if (d.ready) ok(); else if (d.failed) no(new Error(d.failed));
-      else { const p = this.waiting.get(d.id); this.waiting.delete(d.id); d.error ? p.no(new Error(d.error)) : p.ok(d.boxes); }
-    };
-  });
-  async detect(r) {
-    const m = tileMap(r, this.w, this.h), c = this.ctx, w = r.x2 - r.x1, h = r.y2 - r.y1;
-    c.imageSmoothingQuality = 'high';
-    c.fillStyle = 'rgb(114,114,114)'; c.fillRect(0, 0, this.w, this.h);
-    c.drawImage(video, r.x1, r.y1, w, h, m.padX, m.padY, w * m.scale, h * m.scale);
-    const { buffer } = c.getImageData(0, 0, this.w, this.h).data, id = ++this.id;
-    return (await new Promise((ok, no) => { this.waiting.set(id, { ok, no }); this.worker.postMessage({ id, rgba: buffer }, [buffer]); })).map(m.toFrame);
-  }
+function stopCamera() { stream?.getTracks().forEach(t => t.stop()); stream = null; vision = null; video.srcObject = null; camText = ''; }
+
+/** The sharpest bend the map has from `a` to `b` metres ahead: + right, in 1/metres. */
+function mapBend(a, b) {
+  const line = follower.path?.line;
+  if (!line) return 0;
+  const s = follower.at(now()), i = Math.max(0, Math.round((s + a - line[0].s) / 4)), j = Math.min(line.length - 1, Math.round((s + b - line[0].s) / 4));
+  let k = 0;
+  for (let q = i; q <= j; q++) if (Math.abs(line[q].k) > Math.abs(k)) k = line[q].k;
+  return k;
 }
-function stopCamera() { stream?.getTracks().forEach(t => t.stop()); stream = null; video.srcObject = null; camText = ''; }
 
 async function startCamera(me) {
+  let v;
   try {
     camText = 'Camera starting';
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } } });
     if (me !== run) { stopCamera(); return; }
     video.srcObject = stream;
     await video.play();
-    detector ??= new Detector();
-    await detector.ready;
-  } catch (e) { if (me === run) { camText = e.name === 'NotAllowedError' ? 'Camera is blocked for this site' : `Camera: ${e.message}`; detector = null; } return; }
-  const eyes = new Eyes(), cam = new CameraModel(), pins = new Map();
-  cam.fov = settings.fov;
-  while (me === run) {
-    if (document.hidden || video.readyState < 2 || video.videoWidth < video.videoHeight) { camText = video.videoWidth < video.videoHeight ? 'Camera: turn the phone sideways' : camText; await sleep(300); continue; }
-    const t = now(), fw = video.videoWidth, fh = video.videoHeight, cw = fw * 0.45, ch = cw * 256 / 416;
+    v = new Vision(video);
+    await v.ready(x => { if (me === run) camText = x; });
+    if (me !== run) return;
+    vision = v; camText = '';
+    paintView();
+  } catch (e) { if (me === run) camText = e.name === 'NotAllowedError' ? 'Camera is blocked for this site' : `Camera: ${e.message}`; return; }
+  const pins = new Map();
+  let unseen = 0;
+  while (me === run && vision === v) {
+    const sideways = video.videoWidth < video.videoHeight;
+    if (document.hidden || video.readyState < 2 || sideways) { camText = sideways ? 'Camera: turn the phone sideways' : camText; await sleep(300); continue; }
     try {
-      cam.setFrame(fw, fh);
-      const dets = [...await detector.detect({ x1: 0, y1: 0, x2: fw, y2: fh }), ...await detector.detect({ x1: (fw - cw) / 2, y1: (fh - ch) / 2, x2: (fw + cw) / 2, y2: (fh + ch) / 2 })];
+      const o = await v.look(follower, mapBend, now);
       if (me !== run) return;
-      camText = 'Camera on';
-      const { finds, warnings } = eyes.look(dets, fw, cam.f, follower, t);
-      for (const f of finds) await pin(f, pins);
-      if (warnings.length && !driver.busy && !memo) { driver.busy = true; caption(warnings[0].text); audio.speak(warnings[0].text).then(() => { driver.busy = false; }); }
-    } catch (e) { camText = `Camera: ${e.message}`; await sleep(1000); }
-    await sleep(Math.max(150 - (now() - t) * 1000, (now() - t) * 500));
+      if (follower.v > 9) unseen = o.lane ? 0 : unseen + v.ms / 1000;
+      camText = unseen > 20 ? "Camera can't see the lane. Aim it so the horizon is mid-screen" : 'Camera on';
+      if (settings.signs) { for (const x of o.say) warn.push({ text: x.text, t: now() }); for (const f of o.finds) await pin(f, pins); }
+      if (o.bend) warn.unshift({ text: o.bend.text, t: now() });
+    } catch (e) { if (me !== run) return; camText = `Camera: ${e.message}`; await sleep(1000); }
+    await sleep(Math.max(20, v.ms * 0.2));             // a little rest, so the phone doesn't overheat
   }
 }
 /** Save a sign the camera found. The position gets better as you get closer, so it's updated until the sign passes. */
@@ -233,12 +420,13 @@ async function pin(f, pins) {
 function glyph(f) {
   const el = $('glyph');
   if (!f) { el.innerHTML = ''; return; }
-  const c = hue(f);
+  const c = hue(f), icon = { crest: 'M12 72Q50 8 88 72', dip: 'M12 32Q50 96 88 32', arrive: 'M30 88V14H76L64 32L76 50H30' }[f.kind];
+  if (icon) { el.innerHTML = `<path d="${icon}" fill="none" stroke="${c}" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>`; return; }
   let deg, sg = f.side === 'left' ? -1 : 1, grade = f.grade;
   if (f.type !== 'corner') {
     const m = /\b(left|right)\b/i.exec(f.text), k = /\b(hairpin)\b/i.test(f.text) ? 0 : +(/\b([1-6])\b/.exec(f.text)?.[1] ?? 3);
     if (!m) { el.innerHTML = `<circle cx="50" cy="50" r="40" fill="none" stroke="${c}" stroke-width="8"/><path d="M50 26v30M50 70v2" stroke="${c}" stroke-width="10" stroke-linecap="round"/>`; return; }
-    sg = /left/i.test(m[1]) ? -1 : 1; grade = k || 1; deg = k ? null : 180;
+    sg = /left/i.test(m[1]) ? -1 : 1; grade = k || 1; deg = f.type === 'turn' ? { keep: 24, exit: 30 }[f.kind] ?? 90 : k ? null : 180;
   } else deg = f.kind === 'hairpin' ? 180 : f.kind === 'square' ? 90 : null;
   deg ??= { 1: 125, 2: 100, 3: 75, 4: 52, 5: 36, 6: 20 }[grade];
   const p = [[0, 40], [0, 6]], n = 16, L = deg > 150 ? 58 : 48;
@@ -253,13 +441,14 @@ const far = m => m < 8 ? 'now' : settings.unit === 'm' ? `${Math.round(m / 10) *
 let shown = null;
 
 function paint(t) {
-  const f = follower, s = f.path ? f.at(t) : 0, list = f.path ? driver.upcoming.filter(x => x.s - s < 1300) : [];
+  const f = follower, s = f.path ? f.at(t) : 0, list = f.path ? driver.upcoming.filter(x => x.s - s < 1300 && x.kind !== 'soon' && (x.kind !== 'hill' || x.s > s - 15)) : [];
   const a = list[0], b = $('drive');
   b.classList.toggle('moving', mode === 'live' && f.v > 2.3);
   b.classList.toggle('awake', now() < wakeAt);
   if (a !== shown) { glyph(a); shown = a; }
-  $('what').textContent = a ? cap(a.type === 'corner' ? say(a, settings.plain, true) : a.text) : f.path ? 'Clear ahead' : mode === 'live' && f.v < 2 ? 'Drive off to begin' : 'Finding your road';
+  $('what').textContent = a ? cap(a.type === 'corner' ? say(a, settings.plain, true) : a.text) : f.path ? nextTurn(f, s) ?? 'Clear ahead' : mode === 'live' && f.v < 2 ? 'Drive off to begin' : 'Finding your road';
   $('what').style.color = a ? hue(a) : '';
+  $('what').classList.toggle('long', $('what').textContent.length > 22);
   $('more').textContent = a?.mods?.join(', ') ?? '';
   $('far').textContent = a ? far(a.s - s) : '';
   $('then').replaceChildren(...list.slice(1, 4).map(x => {
@@ -270,10 +459,57 @@ function paint(t) {
   }));
   const mph = lastFix && (mode === 'demo' || lastFix.speed !== null) ? Math.round(f.v * (settings.unit === 'm' ? 3.6 : 2.23694)) : '--';
   $('speed').innerHTML = `${mph}<small> ${settings.unit === 'm' ? 'km/h' : 'mph'}</small>`;
+  const limit = vision?.eyes.limit;
+  $('limit').hidden = !limit; $('limit').lastChild.textContent = limit ?? '';
+  $('limit').classList.toggle('over', !!limit && f.v * 2.23694 > limit + 5);
   const [road, status] = $('info').children;
   road.textContent = f.road || (f.path ? 'Unnamed road' : '');
-  status.textContent = [mode === 'demo' && 'Demo: Tail of the Dragon', mode === 'live' && (gpsText || maps.problem || (maps.busy && !f.path ? 'Loading roads' : '')), mode === 'live' && camText].filter(Boolean).join(' · ');
+  status.textContent = [trip && remaining(s), slope !== null && Math.abs(slope) >= 0.02 && `${slope > 0 ? 'Up' : 'Down'} ${Math.round(Math.abs(slope) * 100)}%`, mode === 'demo' && 'Demo: Tail of the Dragon', mode === 'live' && (gpsText || maps.problem || (maps.busy && !f.path ? 'Loading roads' : '')), mode === 'live' && camText, earText].filter(Boolean).join(' · ');
   drawMap($('map'), f, s, list);
+  if (settings.camView && vision) drawLens(f, s);
+}
+const nextTurn = (f, s) => { const n = f.path.turns?.find(q => q.s > s); return n && `${cap(n.text)}, ${far(n.s - s)}`; };
+const longWay = m => settings.unit === 'm' ? `${(m / 1000).toFixed(m < 1e4 ? 1 : 0)} km` : `${(m / 1609.34).toFixed(m < 16093 ? 1 : 0)} mi`;
+function remaining(s) {
+  const p = trip.path, left = follower.path === p ? p.length - s : null;
+  if (left === null) return trip.asking ? 'Finding a new route' : 'Off the route';
+  return `${longWay(left)} left, ${new Date(Date.now() + p.seconds * left / p.length * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+/** What the camera makes of the road, drawn over its picture. */
+function paintView() { const on = settings.camView && !!vision; $('drive').classList.toggle('cam', on); $('bView').hidden = !vision; $('bView').textContent = on ? 'Map' : 'Camera'; }
+$('bView').onclick = () => { settings.camView = !settings.camView; saveSettings(); paintView(); };
+function drawLens(f, s) {
+  const [g, w, h] = fit($('lens')), v = vision.view;
+  if (!v || performance.now() - v.at > 1500) return;
+  const k = Math.max(w / v.fw, h / v.fh), ox = (w - v.fw * k) / 2, oy = (h - v.fh * k) / 2, to = (x, y) => [ox + x * k, oy + y * k], ground = (d, x) => to(...toPixel(d, x, v.fw, v.f, v.horizon));
+  const L = v.lane, mid = L ? ((L.left ?? L.right - 3.6) + (L.right ?? L.left + 3.6)) / 2 : 0;
+  if (L) {          // the lane as the camera sees it
+    const at = (a, d) => ground(d, a + L.b * d + L.c * d * d / 2), a = L.left ?? L.right - 3.6, b = L.right ?? L.left + 3.6, D = [];
+    for (let d = 4; d <= L.range; d *= 1.12) D.push(d);
+    g.beginPath(); D.forEach((d, i) => i ? g.lineTo(...at(a, d)) : g.moveTo(...at(a, d))); [...D].reverse().forEach(d => g.lineTo(...at(b, d))); g.closePath();
+    g.fillStyle = '#58a6ff38'; g.fill();
+    for (const [e, sure] of [[a, L.left !== null], [b, L.right !== null]]) { g.beginPath(); D.forEach((d, i) => i ? g.lineTo(...at(e, d)) : g.moveTo(...at(e, d))); g.strokeStyle = sure ? '#8cc4ff' : '#8cc4ff60'; g.lineWidth = 4; g.stroke(); }
+  }
+  g.strokeStyle = '#ffffff70'; g.lineWidth = 2; g.beginPath(); for (const x of [0.42, 0.55]) { const [a, y] = to(v.fw * x, v.horizon); g.moveTo(a, y); g.lineTo(a + v.fw * 0.03 * k, y); } g.stroke();      // where it thinks the horizon is
+  if (f.path) {     // the map's idea of where the road goes, coloured by how tight it is
+    const here = f.path.point(s), a = here.heading, dots = [];
+    for (let d = 8; d < 170 && s + d < f.path.length; d += Math.max(3, d * 0.09)) {
+      const p = f.path.point(s + d), dx = p.x - here.x, dy = p.y - here.y, z = dx * Math.sin(a) + dy * Math.cos(a), x = dx * Math.cos(a) - dy * Math.sin(a) + mid;
+      if (z < 6) break;
+      dots.push([...ground(z, x + (L ? L.b * z * Math.min(1, 25 / z) : 0)), z, driver.upcoming.find(c => c.type === 'corner' && s + d >= c.s && s + d <= c.end)]);
+    }
+    for (let i = dots.length - 1; i > 0; i--) { const [x, y, z, c] = dots[i], [x2, y2] = dots[i - 1]; g.beginPath(); g.moveTo(x, y); g.lineTo(x2, y2); g.strokeStyle = c ? hue(c) : '#e8e8e4'; g.lineWidth = clamp(v.f * k * 0.3 / z, 2.5, 26); g.stroke(); }
+  }
+  g.font = '700 15px -apple-system, system-ui, sans-serif'; g.textBaseline = 'bottom'; g.textAlign = 'left';
+  for (const q of v.tracks) {
+    const [x1, y1] = to(q.box.x1, q.box.y1), [x2, y2] = to(q.box.x2, q.box.y2), lit = q.lamps.at(-1), sign = q.group < LIGHT;
+    if (sign && q.sure === 'other') continue;
+    const c = q.group === LIGHT ? { red: '#ff5a4a', yellow: '#ffe25a', green: '#6fe08a' }[lit] ?? '#fff' : q.group >= CONE ? '#ff8436' : '#ffb021';
+    const text = sign ? q.sure ? cap(q.sure.replace('advise', 'advised').replace(/^s /, 'S-bend ')) : '' : q.group === LIGHT ? cap(lit ?? 'light') : ['Cone', 'Barrier', 'Object'][q.group - CONE];
+    g.strokeStyle = c; g.lineWidth = 3; g.strokeRect(x1 - 3, y1 - 3, x2 - x1 + 6, y2 - y1 + 6);
+    if (text) { const tw = g.measureText(text).width + 12, lx = clamp(x1 - 3, 0, w - tw); g.fillStyle = c; g.fillRect(lx, y1 - 25, tw, 21); g.fillStyle = '#111'; g.fillText(text, lx + 6, y1 - 6); }
+  }
 }
 const cap = s => s[0].toUpperCase() + s.slice(1);
 
@@ -300,7 +536,7 @@ function drawRoads(g, roads, x, y, r, to, k) {
 function drawMap(c, f, s, list) {
   const [g, w, h] = fit(c);
   if (!f.path) return;
-  const wide = innerWidth > innerHeight, top = wide ? 60 : $('card').offsetHeight, bottom = wide ? 40 : 190;
+  const small = settings.camView && !!vision, wide = innerWidth > innerHeight, top = small ? 14 : wide ? 60 : $('card').offsetHeight, bottom = small ? 24 : wide ? 40 : 190;
   const here = f.path.point(s), look = f.path.point(Math.min(s + 60, f.path.length)), a = Math.atan2(look.x - here.x, look.y - here.y);
   smooth = smooth === null ? a : smooth + turn(smooth, a) * 0.15;
   const range = 230 + f.v * 7, k = Math.max(h - top - bottom, 120) / range, cx = w / 2, cy = h - bottom, sin = Math.sin(smooth), cos = Math.cos(smooth);
@@ -312,11 +548,11 @@ function drawMap(c, f, s, list) {
     for (const p of line) { if (p.s < from) continue; if (p.s > end) break; const q = to(p.x, p.y); on ? g.lineTo(...q) : g.moveTo(...q); on = true; }
     g.strokeStyle = color; g.lineWidth = lw; g.stroke();
   };
-  trace(s - 60, s + range * 1.3, '#e8e8e4', Math.max(9 * k, 6));
+  trace(s - 60, s + range * 1.3, f.path.isRoute ? '#7cc4ff' : '#e8e8e4', Math.max(9 * k, 6));
   for (const x of list) if (x.type === 'corner' && x.s < s + range * 1.3) trace(x.s, x.end, hue(x), Math.max(9 * k, 6));
   g.font = '700 19px -apple-system, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
   for (const x of list) {
-    if (x.s > s + range * 1.2 || x.apex < s) continue;
+    if (x.s > s + range * 1.2 || x.apex < s || x.kind === 'soon') continue;
     const p = f.path.point(x.apex), [px, py] = to(p.x, p.y);
     if (x.type === 'corner') {
       const out = x.side === 'left' ? 1 : -1, a2 = p.heading - smooth;            // label on the outside of the bend
@@ -337,10 +573,10 @@ const compass = h => ['north', 'northeast', 'east', 'southeast', 'south', 'south
 
 function openNotes() {
   const list = $('list'), me = lastFix;
-  $('nMsg').textContent = notes.length ? '' : 'Nothing yet. Tap Mark while driving to record a note at that spot, or add one on the map.';
+  $('nMsg').textContent = notes.length ? '' : VOICE ? 'Nothing yet. Say “mark” while driving, or add a note on the map.' : 'Nothing yet. Tap Mark while driving to record a note at that spot, or add one on the map.';
   list.replaceChildren(...[...notes].sort((a, b) => me ? metres(a, me) - metres(b, me) : b.at - a.at).map(n => {
     const b = document.createElement('button'), l = document.createElement('span'), r = document.createElement('small');
-    l.textContent = n.text || 'Note';
+    l.textContent = n.text || 'Marked, no name yet';
     l.append(Object.assign(document.createElement('small'), { textContent: [n.road, n.both ? 'both directions' : compass(n.heading), n.audio && `sound, ${Math.max(1, Math.round(n.seconds))} s`, n.seen && 'found by camera'].filter(Boolean).join(' · ') }));
     if (me) { const d = metres(n, me); r.textContent = d < 1500 ? far(Math.max(d, 6)) : `${Math.round(d / (settings.unit === 'm' ? 1000 : 1609.34))} ${settings.unit === 'm' ? 'km' : 'mi'}`; r.style.flex = 'none'; }
     b.append(l, r);
@@ -354,7 +590,7 @@ $('nAdd').onclick = async () => { const p = await place(null); if (p) openEdit({
 
 const b64 = { to: d => { let s = ''; const u = new Uint8Array(d); for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode(...u.subarray(i, i + 8192)); return btoa(s); }, from: s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer };
 $('nOut').onclick = async () => {
-  const file = new File([JSON.stringify({ paceNotes: 1, notes: notes.map(n => n.audio ? { ...n, audio: { type: n.audio.type, data: b64.to(n.audio.data) } } : n) })], 'pace-notes-backup.json', { type: 'application/json' });
+  const file = new File([JSON.stringify({ paceNotes: 1, notes: notes.map(n => n.audio ? { ...n, clip: undefined, audio: { type: n.audio.type, data: b64.to(n.audio.data) } } : { ...n, clip: undefined }) })], 'pace-notes-backup.json', { type: 'application/json' });
   try { if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file] }); return; } } catch (e) { if (e.name === 'AbortError') return; }
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
@@ -418,7 +654,8 @@ $('ePlay').onclick = () => { audio.unlock(); audio.hush(); audio.play(ed).catch(
 $('eDrop').onclick = () => { delete ed.audio; delete ed.audioId; delete ed.seconds; paintEdit(); };
 $('eMove').onclick = async () => { const p = await place(ed); if (p) { Object.assign(ed, p); paintEdit(); } };
 $('eBoth').onchange = () => { ed.both = $('eBoth').checked; paintEdit(); };
-const closeEdit = () => { edRec?.stop(); edRec = null; audio.hush(); show('edit', false); openNotes(); };
+let backTo = null;
+const closeEdit = () => { edRec?.stop(); edRec = null; audio.hush(); show('edit', false); const b = backTo ?? openNotes; backTo = null; if (b === openReview && !todo().length) left(); else b(); };
 $('eCancel').onclick = closeEdit;
 $('eDel').onclick = async () => {
   if ($('eDel').textContent !== 'Tap again to delete') { $('eDel').textContent = 'Tap again to delete'; setTimeout(() => { $('eDel').textContent = 'Delete'; }, 3000); return; }
@@ -428,8 +665,8 @@ $('eSave').onclick = async () => {
   if (edRec) await $('eRec').onclick();
   const text = $('eText').value.trim();
   if (!text && !ed.audio) { $('eMsg').textContent = 'Type what to say, or add a sound.'; return; }
-  const { fresh, ...n } = ed, len = Math.max(0, parseFloat($('eLen').value) || 0);
-  Object.assign(n, { text: text || 'Voice note', here: !!$('eHere').value, both: $('eBoth').checked, replace: $('eRep').checked, length: len / (settings.unit === 'm' ? 1 : FT) });
+  const { fresh, todo: _, clip, ...n } = ed, len = Math.max(0, parseFloat($('eLen').value) || 0);
+  Object.assign(n, { text: text || 'Voice note', here: !!$('eHere').value, both: $('eBoth').checked, replace: $('eRep').checked && (ed.replace || true), length: len / (settings.unit === 'm' ? 1 : FT) });
   if (n.seen && n.text !== notes.find(x => x.id === n.id)?.text) { delete n.seen; delete n.kind; }       // edited by hand: it's yours now
   try { await saveNote(n); closeEdit(); } catch (e) { $('eMsg').textContent = `Not saved: ${e.message}`; }
 };
@@ -501,16 +738,18 @@ function paintSettings() {
 }
 function openSettings() {
   $('sLead').value = settings.lead; $('sDelay').value = settings.delay; $('sPlain').value = settings.plain ? '1' : ''; $('sGent').value = settings.gentlest; $('sSigns').checked = settings.signs;
-  $('sUnit').value = settings.unit; $('sRate').value = settings.rate; $('sCam').checked = settings.camera; $('sMsg').textContent = '';
+  $('sUnit').value = settings.unit; $('sRate').value = settings.rate; $('sCam').checked = settings.camera; $('sListen').checked = settings.listen; $('sHills').checked = settings.hills; $('sMsg').textContent = '';
+  $('sTuned').textContent = settings.tuned ? `Tuned for this phone: ${settings.tuned.n} threads, about ${Math.max(1, Math.round(1000 / (settings.tuned.ms * 1.2 + 20)))} looks a second.` : '';
   $('sVoice').replaceChildren(new Option('Automatic', ''), ...audio.voices().map(v => new Option(`${v.name} (${v.lang})`, v.voiceURI, false, v.voiceURI === settings.voice)));
   paintSettings();
   show('set', true);
 }
 $('set').oninput = () => {
-  Object.assign(settings, { lead: +$('sLead').value, delay: +$('sDelay').value, plain: !!$('sPlain').value, gentlest: +$('sGent').value, signs: $('sSigns').checked, unit: $('sUnit').value, rate: +$('sRate').value, voice: $('sVoice').value });
+  Object.assign(settings, { lead: +$('sLead').value, delay: +$('sDelay').value, plain: !!$('sPlain').value, gentlest: +$('sGent').value, signs: $('sSigns').checked, hills: $('sHills').checked, unit: $('sUnit').value, rate: +$('sRate').value, voice: $('sVoice').value });
   saveSettings(); paintSettings();
 };
-$('sCam').onchange = () => { settings.camera = $('sCam').checked; saveSettings(); if (mode === 'live') { if (settings.camera) startCamera(run); else { const live = run; stopCamera(); if (live === run) begin('live'); } } };
+$('sCam').onchange = () => { settings.camera = $('sCam').checked; saveSettings(); if (mode === 'live') { if (settings.camera) startCamera(run); else begin('live', trip); } };
+$('sListen').onchange = () => { settings.listen = $('sListen').checked; saveSettings(); if (mode) { stopMic(); earText = ''; if (settings.listen) startMic(run); } };
 $('sTest').onclick = () => { audio.unlock(); audio.hush(); audio.speak(settings.plain ? 'Medium left tightens into easy right' : 'Left 3 tightens into right 4'); };
 $('sArea').onclick = async () => {
   $('sArea').disabled = true;
@@ -522,16 +761,82 @@ $('sArea').onclick = async () => {
 };
 $('sDone').onclick = () => { audio.hush(); show('set', false); };
 
+// ---------------------------------------------------------------- Destination
+
+const here = () => lastFix && now() - lastFix.t < 60 ? Promise.resolve(lastFix) : new Promise((ok, no) => navigator.geolocation ? navigator.geolocation.getCurrentPosition(({ coords: c }) => ok(lastFix = { lat: c.latitude, lon: c.longitude, speed: null, heading: null, acc: c.accuracy, t: now() }), e => no(new Error(e.code === 1 ? 'Location is off for this site. Allow it, then try again.' : "Can't get your location yet. Try again outside.")), { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 }) : no(new Error('This browser has no location.')));
+const line = (title, detail, side = '') => { const b = document.createElement('button'), l = document.createElement('span'); l.textContent = title; l.append(Object.assign(document.createElement('small'), { textContent: detail })); b.append(l, Object.assign(document.createElement('small'), { textContent: side, style: 'flex:none' })); return b; };
+let looking = 0, chosen = null;
+
+function paintPlaces() { $('recent').replaceChildren(...settings.places.slice(0, 4).map(p => Object.assign(document.createElement('button'), { textContent: p.name, onclick: () => openRoute(p) }))); }
+function openDest(title) { $('dTitle').textContent = title; $('dMsg').textContent = ''; $('dList').replaceChildren(); $('dRoute').hidden = true; show('dest', true); $('dest').scrollTop = 0; }
+
+$('go').onsubmit = async e => {
+  e.preventDefault();
+  const q = $('q').value.trim(), me = ++looking;
+  if (!q) return;
+  $('q').blur();
+  openDest('Where to?');
+  $('dMsg').textContent = 'Searching…';
+  try {
+    const near = await here().catch(() => null), list = await search(q, near);
+    if (me !== looking) return;
+    $('dMsg').textContent = list.length ? '' : 'Nothing found. Try the street address with the town, or paste coordinates or a maps link.';
+    $('dList').replaceChildren(...list.map(p => { const b = line(p.name, p.detail, near ? longWay(metres(p, near)) : ''); b.onclick = () => openRoute(p); return b; }));
+    if (list.length === 1 && list[0].detail === 'Coordinates') openRoute(list[0]);
+  } catch (err) { if (me === looking) $('dMsg').textContent = err.message; }
+};
+
+async function openRoute(to) {
+  const me = ++looking;
+  openDest(to.name);
+  $('dMsg').textContent = 'Building your route…';
+  try {
+    const from = await here(), r = await findRoute(from, to);
+    if (me !== looking) return;
+    const mid = { lat: (from.lat + to.lat) / 2, lon: (from.lon + to.lon) / 2 };
+    if (maps.roads.flat && metres(maps.roads.flat, mid) > 40000) maps = new Maps();
+    const path = new RoutePath(maps.roads, r);
+    chosen = { to, path };
+    path.attach(maps.roads);
+    settings.places = [{ name: to.name, detail: to.detail, lat: to.lat, lon: to.lon }, ...settings.places.filter(p => metres(p, to) > 60)].slice(0, 6);
+    saveSettings();
+    maps.onTile = () => { if (chosen === null || me !== looking) return; if (path.attach(maps.roads)) paintRoute(); };
+    for (const [a, b] of along(path, 0, 9000)) maps.want(a, b);
+    paintRoute();
+  } catch (err) { if (me === looking) $('dMsg').textContent = err.message; }
+}
+
+function paintRoute() {
+  const { path } = chosen, s = path.summary(), min = Math.round(s.seconds / 60), list = path.features.filter(f => f.kind !== 'soon' && (f.type === 'turn' || (f.type === 'corner' ? f.grade <= settings.gentlest : settings.signs)));
+  $('dMsg').textContent = '';
+  $('dRoute').hidden = false;
+  $('dSum').textContent = `${longWay(s.metres)}, about ${min < 60 ? `${Math.max(1, min)} min` : `${Math.floor(min / 60)} h ${min % 60} min`}`;
+  $('dCount').textContent = `${s.corners} corners${s.tight ? `, ${s.tight} of them tight (1 to 3)` : ''}, ${s.turns} turn${s.turns === 1 ? '' : 's'}. Signs and lights from the map fill in as you drive.`;
+  $('dNotes').replaceChildren(...list.slice(0, 300).map(f => { const b = document.createElement('li'); b.style.setProperty('--c', hue(f)); b.append(cap(say(f, settings.plain)), ' ', Object.assign(document.createElement('small'), { textContent: longWay(f.s) })); return b; }));
+  $('dMore').textContent = list.length > 300 ? `And ${list.length - 300} more.` : '';
+  requestAnimationFrame(() => {
+    const [g, w, h] = fit($('dMap')), P = path.pts, xs = P.map(p => p.x), ys = P.map(p => p.y), X = xs.reduce((a, b) => Math.min(a, b)), X2 = xs.reduce((a, b) => Math.max(a, b)), Y = ys.reduce((a, b) => Math.min(a, b)), Y2 = ys.reduce((a, b) => Math.max(a, b));
+    const k = Math.min((w - 40) / (X2 - X || 1), (h - 40) / (Y2 - Y || 1)), to = p => [w / 2 + (p.x - (X + X2) / 2) * k, h / 2 - (p.y - (Y + Y2) / 2) * k];
+    const draw = (pts, c, lw) => { g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(...to(p)) : g.moveTo(...to(p))); g.strokeStyle = c; g.lineWidth = lw; g.stroke(); };
+    draw(P, '#7cc4ff', 5);
+    for (const f of path.features) if (f.type === 'corner' && f.grade <= 4) draw(path.line.filter(p => p.s >= f.s && p.s <= f.end), hue(f), 6);
+    for (const [p, c] of [[P[0], '#fff'], [P.at(-1), '#ffb021']]) { g.fillStyle = c; g.strokeStyle = '#0c0e12'; g.lineWidth = 3; g.beginPath(); g.arc(...to(p), 8, 0, 7); g.fill(); g.stroke(); }
+  });
+}
+$('dBack').onclick = () => { looking++; chosen = null; show('dest', false); };
+$('dGo').onclick = () => { audio.unlock(); const c = chosen; chosen = null; looking++; show('dest', false); begin('live', c); };
+
 // ---------------------------------------------------------------- Buttons
 
 $('bGo').onclick = () => { audio.unlock(); begin('live'); };
 $('bDemo').onclick = () => { audio.unlock(); begin('demo'); };
-$('bStop').onclick = () => { stop(); $('drive').hidden = true; show('intro', true); };
+$('bStop').onclick = () => { stop(); $('drive').hidden = true; show('intro', true); paintIntro(); if (VOICE && todo().length) openReview(); };
 $('bNotes').onclick = $('bNotes0').onclick = async () => { await notesReady; openNotes(); };
 $('bSet').onclick = $('bSet0').onclick = openSettings;
 document.addEventListener('pointerdown', () => { wakeAt = now() + 6; });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || !mode) return;
   audio.unlock(); keepAwake();
-  if (mode === 'live' && settings.camera && (!stream || stream.getVideoTracks().some(t => t.readyState === 'ended'))) { stopCamera(); begin('live'); }
+  if (VOICE && settings.listen && !mic?.alive()) { stopMic(); startMic(run); }
+  if (mode === 'live' && settings.camera && (!stream || stream.getVideoTracks().some(t => t.readyState === 'ended'))) { begin('live', trip); }
 });
