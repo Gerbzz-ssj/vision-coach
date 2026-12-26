@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pace Notes</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Pace Notes">
+<meta name="theme-color" content="#0c0e12">
+<link rel="icon" href="icon-180.png"><link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="drive" hidden>
+  <canvas id="map" aria-hidden="true"></canvas>
+  <video id="video" playsinline muted autoplay></video>
+  <div id="card">
+    <div id="next"><svg id="glyph" viewBox="0 0 100 100" aria-hidden="true"></svg><div><div id="what"></div><div id="more"></div><div id="far"></div></div></div>
+    <div id="then"></div>
+  </div>
+  <div id="side"><button id="bNotes">Notes</button><button id="bSet">Settings</button><button id="bStop">Stop</button></div>
+  <div id="said" aria-live="off"></div>
+  <div id="osm">© OpenStreetMap contributors</div>
+  <div id="foot"><div id="speed">--<small> mph</small></div><div id="info"><b></b><span></span></div><button id="mark" class="go">Mark</button></div>
+</div>
+
+<div id="intro" class="page"><div>
+  <h1>Pace Notes</h1>
+  <p>Reads the road ahead and calls the corners before you reach them, like a rally co-driver.</p>
+  <ul>
+    <li>Numbers go from <b>1, very tight</b>, to <b>6, barely a bend</b>.</li>
+    <li>Tap <b>Mark</b> to record your own note at that spot. It plays before you get there next time.</li>
+    <li>Calls come from map data, and maps can be wrong. No call never means a clear road.</li>
+    <li>Drive to what you can see and keep to the speed limit. Set it up before you move off.</li>
+  </ul>
+  <div class="row"><button id="bGo" class="go">Start driving</button><button id="bDemo">Try the demo</button></div>
+  <div class="row"><button id="bNotes0">My notes</button><button id="bSet0">Settings</button></div>
+  <p class="quiet" id="offline">Saving the app to this phone…</p>
+  <p class="quiet">Your location goes only to the OpenStreetMap road server, as the map square you're in. Notes, recordings and video stay on this phone.</p>
+</div></div>
+
+<div id="notes" class="page" hidden><div>
+  <div class="head"><h1>My notes</h1><button id="nDone">Done</button></div>
+  <div class="row"><button id="nAdd" class="go">Add on the map</button><button id="nOut">Back up</button><label class="btn" style="display:flex;align-items:center">Restore<input id="nIn" type="file" accept=".json,application/json" hidden></label></div>
+  <p id="nMsg" class="quiet"></p>
+  <div id="list"></div>
+</div></div>
+
+<div id="edit" class="page" hidden><div>
+  <div class="head"><h1 id="eTitle">Note</h1><button id="eCancel">Cancel</button></div>
+  <p id="eWhere" class="quiet"></p>
+  <label for="eText">What to say</label>
+  <input id="eText" maxlength="120" autocomplete="off" autocapitalize="sentences" placeholder="Left 3 tightens, bump on exit">
+  <div class="chips" id="chips"></div>
+  <h2>Or play a sound instead</h2>
+  <p id="eAudio" class="quiet">No recording.</p>
+  <div class="row"><button id="eRec">Record</button><label class="btn" style="display:flex;align-items:center">Choose a file<input id="eFile" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac" hidden></label><button id="ePlay">Play it</button><button id="eDrop" class="bad">Remove sound</button></div>
+  <h2>When and where</h2>
+  <label class="f"><span>Play it</span><select id="eHere"><option value="">Before I get there</option><option value="1">Right at the spot</option></select></label>
+  <label class="f"><span>Length of road it covers<small id="eUnit"></small></span><input id="eLen" type="number" inputmode="numeric" min="0" max="20000" step="50" style="width:110px" placeholder="0"></label>
+  <label class="f"><span>Both directions</span><input id="eBoth" type="checkbox"></label>
+  <label class="f"><span>Replace the automatic call here<small>Use this when the map gets a corner wrong</small></span><input id="eRep" type="checkbox"></label>
+  <div class="row"><button id="eMove">Move it on the map</button><button id="eDel" class="bad">Delete</button></div>
+  <p id="eMsg" class="quiet"></p>
+  <div class="row"><button id="eSave" class="go">Save</button></div>
+</div></div>
+
+<div id="place" hidden><canvas id="pMap"></canvas>
+  <div id="placeTop"><div id="placeMsg">Drag the map so the mark is on the road</div><button id="pCancel">Cancel</button></div>
+  <div id="placeBar"><div class="row"><button id="pIn" aria-label="Zoom in">+</button><button id="pOut" aria-label="Zoom out">−</button><button id="pFlip">Flip direction</button><button id="pOk" class="go">Place here</button></div></div>
+</div>
+
+<div id="set" class="page" hidden><div>
+  <div class="head"><h1>Settings</h1><button id="sDone">Done</button></div>
+  <h2>Calls</h2>
+  <label class="f"><span>Warning time: <b id="vLead"></b><small>From the end of the call to the corner, plus extra for slowing down</small></span><input id="sLead" type="range" min="2" max="8" step="0.5"></label>
+  <label class="f"><span>Speaker delay: <b id="vDelay"></b><small>Raise it if Bluetooth makes calls late or clips the first word</small></span><input id="sDelay" type="range" min="0" max="2" step="0.1"></label>
+  <label class="f"><span>Style</span><select id="sPlain"><option value="">Rally: left 3</option><option value="1">Plain: medium left</option></select></label>
+  <label class="f"><span>Call corners</span><select id="sGent"><option value="6">All of them, 1 to 6</option><option value="5">1 to 5</option><option value="4">1 to 4</option><option value="3">Only tight ones, 1 to 3</option></select></label>
+  <label class="f"><span>Signs, lights and bumps</span><input id="sSigns" type="checkbox"></label>
+  <label class="f"><span>Distances</span><select id="sUnit"><option value="ft">Feet</option><option value="m">Meters</option></select></label>
+  <h2>Voice</h2>
+  <label class="f"><span>Voice</span><select id="sVoice" style="max-width:60%"></select></label>
+  <label class="f"><span>Speed: <b id="vRate"></b></span><input id="sRate" type="range" min="0.8" max="1.5" step="0.05"></label>
+  <div class="row"><button id="sTest">Hear it</button></div>
+  <h2>Camera</h2>
+  <label class="f"><span>Use the camera<small>Finds stop signs and lights missing from the map and saves them as notes. Calls out people, bikes and animals in your path when it sees them. Uses more battery.</small></span><input id="sCam" type="checkbox"></label>
+  <h2>Offline roads</h2>
+  <p class="quiet">Roads you drive are saved by themselves. Before a trip with no signal, save the area on Wi-Fi: about 17 miles across, around where you are.</p>
+  <div class="row"><button id="sArea">Save roads around me</button></div>
+  <p id="sMsg" class="quiet"></p>
+</div></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
